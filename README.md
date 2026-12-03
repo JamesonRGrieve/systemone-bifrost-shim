@@ -38,7 +38,7 @@ The assistant message content is the model's answer as JSON, ready for `json.loa
 
 ## Configuration
 
-`config/models.json` maps each public model ID to one llama-server (each llama-server serves one model):
+`config/models.json` maps each public model ID to the llama-server(s) serving it (each llama-server serves one model):
 
 ```json
 {
@@ -50,6 +50,16 @@ The assistant message content is the model's answer as JSON, ready for `json.loa
 ```
 
 `kind` is `decision` (the default) or `embeddings`.
+
+To spread one model over several llama-servers (one per GPU, say), list them in `upstreams` instead of `upstream`. Each request goes to the server with the fewest requests in flight; a tie goes to the first listed. Useful because llama-server answers `/v1/systemone` requests one at a time.
+
+```json
+{
+  "models": {
+    "d1-2b": {"upstreams": ["http://127.0.0.1:8080", "http://127.0.0.1:8082"]}
+  }
+}
+```
 
 Environment:
 

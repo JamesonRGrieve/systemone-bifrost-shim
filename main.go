@@ -18,8 +18,10 @@
 // upstream JSON, unchanged, so a client asking for response_format json_object
 // can json.loads it directly.
 //
-// Each entry in models.json is one OpenAI "model" bound to one llama-server
-// (each llama-server serves one model). A model of kind "embeddings" is a
+// Each entry in models.json is one OpenAI "model" bound to one or more
+// llama-servers serving that same model ("upstream", or "upstreams" for several,
+// e.g. one per GPU). Each request goes to the upstream with the fewest requests in
+// flight, ties to the first listed. A model of kind "embeddings" is a
 // llama-server --embedding behind POST /v1/embeddings, passed through as is, so a
 // GPU tier's embedder rides the same bifrost provider. Config is read at startup.
 //
@@ -39,6 +41,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,9 +49,32 @@ const httpTimeout = 120 * time.Second // a cold model load plus a long state
 
 type modelCfg struct {
 	Upstream string `json:"upstream"` // llama-server base URL, e.g. http://127.0.0.1:8080
+	// Upstreams lists several llama-servers serving the same model (one per GPU);
+	// "upstream", if set too, is added first.
+	Upstreams []string `json:"upstreams"`
 	// Kind is "decision" (default: chat completions -> /v1/systemone) or
 	// "embeddings" (/v1/embeddings passed through to a llama-server --embedding).
 	Kind string `json:"kind"`
+
+	pool []*upstream
+}
+
+type upstream struct {
+	url      string
+	inFlight atomic.Int64
+}
+
+// pick returns the upstream with the fewest requests in flight (ties: the first),
+// already counted; the caller must call done.
+func (m modelCfg) pick() (u *upstream, done func()) {
+	u = m.pool[0]
+	for _, c := range m.pool[1:] {
+		if c.inFlight.Load() < u.inFlight.Load() {
+			u = c
+		}
+	}
+	u.inFlight.Add(1)
+	return u, func() { u.inFlight.Add(-1) }
 }
 
 type config struct {
@@ -81,10 +107,17 @@ func loadConfig() error {
 		return fmt.Errorf("%s defines no models", cfgPath)
 	}
 	for name, m := range cfg.Models {
-		if m.Upstream == "" {
+		urls := m.Upstreams
+		if m.Upstream != "" {
+			urls = append([]string{m.Upstream}, urls...)
+		}
+		if len(urls) == 0 {
 			return fmt.Errorf("model %q has no upstream", name)
 		}
-		m.Upstream = strings.TrimRight(m.Upstream, "/")
+		m.pool = nil
+		for _, u := range urls {
+			m.pool = append(m.pool, &upstream{url: strings.TrimRight(u, "/")})
+		}
 		if m.Kind == "" {
 			m.Kind = "decision"
 		}
@@ -117,7 +150,9 @@ func truncate(s string, n int) string {
 // systemone posts a decision request to the model's llama-server.
 func systemone(name string, m modelCfg, body map[string]any) (json.RawMessage, int, error) {
 	b, _ := json.Marshal(body)
-	resp, err := client.Post(m.Upstream+"/v1/systemone", "application/json", bytes.NewReader(b))
+	u, done := m.pick()
+	defer done()
+	resp, err := client.Post(u.url+"/v1/systemone", "application/json", bytes.NewReader(b))
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -322,7 +357,9 @@ func handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := json.Marshal(body)
-	resp, err := client.Post(m.Upstream+"/v1/embeddings", "application/json", bytes.NewReader(b))
+	u, done := m.pick()
+	defer done()
+	resp, err := client.Post(u.url+"/v1/embeddings", "application/json", bytes.NewReader(b))
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -353,7 +390,11 @@ func main() {
 
 	names := make([]string, 0, len(cfg.Models))
 	for n, m := range cfg.Models {
-		names = append(names, n+"->"+m.Upstream)
+		urls := make([]string, 0, len(m.pool))
+		for _, u := range m.pool {
+			urls = append(urls, u.url)
+		}
+		names = append(names, n+"->"+strings.Join(urls, "|"))
 	}
 	sort.Strings(names)
 	log.Printf("systemone-shim on %s (%d models: %s)", addr, len(cfg.Models), strings.Join(names, ", "))
