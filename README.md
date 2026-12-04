@@ -77,6 +77,25 @@ llama-server -m nomic-embed-text-v1.5.Q8_0.gguf --embedding --pooling mean -ngl 
 
 A question is read in one batch, so `-b` and `-ub` must hold the whole state. On a 4 GB GTX 970 (Vulkan build) the two together use about 3.2 GB.
 
+### strands-decider v2 (`strands/`)
+
+strands-decider v2 has no llama.cpp decision type. Its Gemma4 torso converts to GGUF as a plain Gemma4 model: convert from a folder without `decision_config.json` and `readout.safetensors`, or the converter takes it for a Qwen-based decider. `strands/strands_adapter.py` serves `/v1/systemone` in the same shape llama.cpp does. It renders the request with `strands_decider.core`, reads the last token's hidden state from llama-server, and applies the checkpoint's own readout. Point an upstream at the adapter, one adapter per llama-server:
+
+```bash
+llama-server -m strands-e2b-v2-Q8_0.gguf -ngl 99 -np 1 -c 1024 -b 1024 -ub 1024 \
+  --embeddings --pooling last --embd-normalize -1 \
+  --override-kv gemma4.attention.causal=bool:false --port 8083
+pip install --no-deps strands-decider==0.4.0 && pip install -r strands/requirements.txt   # no torch
+python strands/strands_adapter.py --checkpoint strands-decider-e2b-v2 --llama http://127.0.0.1:8083 --port 8084
+python strands/golden_check.py http://127.0.0.1:8084     # health gate: exit 0 when the golden request answers right
+```
+
+- **Attention:** the model was trained with a prefix-bidirectional mask that llama.cpp can't express. Non-causal attention tracks the torch engine (93.3 vs 93.0 balanced on a 154-part RPG set); causal attention scores worse (90.1).
+- **Batch size:** non-causal attention needs the whole prompt in one ubatch, so `-ub` must cover the longest state plus question.
+- **Memory and speed:** Q8_0 takes about 2.9 GB of GPU memory at `-ub 512`.
+- **Answers:** a choice's `confidence` and a score's value (the expected level, not the top level's index) differ in meaning from d1's.
+- **Questions:** every choice needs at least two options.
+
 ## Build
 
 Standard library only. A version tag builds a static linux/amd64 binary and attaches it to the release (`.github/workflows/release.yml`).

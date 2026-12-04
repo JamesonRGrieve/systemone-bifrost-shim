@@ -1,0 +1,4 @@
+{"request": {"state": "Garrow sits down and tips his dice cup out.",
+             "questions": {"kind": {"type": "choice", "instructions": "What does Garrow do?",
+                                    "criteria": {"gamble": "plays a game of chance", "fight": "attacks someone"}}}},
+ "expect": {"kind": "gamble"}}

@@ -1,0 +1,6 @@
+# strands-decider is installed with --no-deps (its torch stack is not needed); these are what strands_decider.core imports.
+strands-decider==0.4.0
+numpy==2.5.5
+pydantic==2.14.4
+tokenizers==0.23.3
+safetensors==0.8.0

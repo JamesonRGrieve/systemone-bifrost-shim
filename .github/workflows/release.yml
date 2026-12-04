@@ -27,10 +27,16 @@ jobs:
         run: |
           go build -trimpath -ldflags "-s -w" -o systemone-bifrost-shim-linux-amd64 .
           sha256sum systemone-bifrost-shim-linux-amd64 > systemone-bifrost-shim-linux-amd64.sha256
+      - name: Package the strands adapter
+        run: |
+          tar czf strands-adapter.tar.gz strands/strands_adapter.py strands/golden_check.py strands/golden.json strands/requirements.txt
+          sha256sum strands-adapter.tar.gz > strands-adapter.tar.gz.sha256
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             systemone-bifrost-shim-linux-amd64
             systemone-bifrost-shim-linux-amd64.sha256
+            strands-adapter.tar.gz
+            strands-adapter.tar.gz.sha256
           generate_release_notes: true
