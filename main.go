@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -64,13 +65,23 @@ type upstream struct {
 	inFlight atomic.Int64
 }
 
-// pick returns the upstream with the fewest requests in flight (ties: the first),
-// already counted; the caller must call done.
+// pick returns the upstream with the fewest requests in flight, already counted;
+// the caller must call done. A tie goes to one of the tied upstreams at random:
+// always taking the first sent it 61% of a two-GPU pool's calls under RPG's
+// run98 (2026-12-04), saturating its slots while the other GPU had room.
 func (m modelCfg) pick() (u *upstream, done func()) {
-	u = m.pool[0]
-	for _, c := range m.pool[1:] {
-		if c.inFlight.Load() < u.inFlight.Load() {
-			u = c
+	var best int64
+	tied := 0
+	for i, c := range m.pool {
+		n := c.inFlight.Load()
+		switch {
+		case i == 0 || n < best:
+			u, best, tied = c, n, 1
+		case n == best:
+			tied++
+			if rand.IntN(tied) == 0 { // reservoir sampling: each tied upstream equally likely
+				u = c
+			}
 		}
 	}
 	u.inFlight.Add(1)

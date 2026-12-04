@@ -51,7 +51,7 @@ The assistant message content is the model's answer as JSON, ready for `json.loa
 
 `kind` is `decision` (the default) or `embeddings`.
 
-To spread one model over several llama-servers (one per GPU, say), list them in `upstreams` instead of `upstream`. Each request goes to the server with the fewest requests in flight; a tie goes to the first listed. Useful because llama-server answers `/v1/systemone` requests one at a time.
+To spread one model over several llama-servers (one per GPU, say), list them in `upstreams` instead of `upstream`. Each request goes to the server with the fewest requests in flight; a tie goes to one of the tied servers at random, so an idle pool shares its calls evenly. Useful because llama-server answers `/v1/systemone` requests one at a time.
 
 ```json
 {
