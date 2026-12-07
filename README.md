@@ -61,6 +61,16 @@ To spread one model over several llama-servers (one per GPU, say), list them in 
 }
 ```
 
+### Overload and hang-ups
+
+Each upstream holds at most `max_in_flight` requests (per model; default 16, about four slots plus a short queue). When every upstream of a model is full, the shim answers `503` with `Retry-After: 1` at once rather than queueing. Callers should cap their own concurrency below the pool's slot count and back off on 503.
+
+When a caller hangs up, its upstream request is cancelled and llama-server drops the task, so an abandoned call frees its slot immediately instead of holding it until the shim's 120 s timeout.
+
+```json
+{"models": {"d1-2b": {"upstreams": ["http://127.0.0.1:8080", "http://127.0.0.1:8082"], "max_in_flight": 8}}}
+```
+
 Environment:
 
 | Variable | Default |

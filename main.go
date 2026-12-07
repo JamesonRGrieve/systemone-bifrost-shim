@@ -21,9 +21,16 @@
 // Each entry in models.json is one OpenAI "model" bound to one or more
 // llama-servers serving that same model ("upstream", or "upstreams" for several,
 // e.g. one per GPU). Each request goes to the upstream with the fewest requests in
-// flight, ties to the first listed. A model of kind "embeddings" is a
+// flight, ties broken at random. A model of kind "embeddings" is a
 // llama-server --embedding behind POST /v1/embeddings, passed through as is, so a
 // GPU tier's embedder rides the same bifrost provider. Config is read at startup.
+//
+// Each call is tied to its caller: when the caller hangs up, the upstream request is
+// cancelled, and llama-server drops the task. An upstream already holding
+// max_in_flight requests (per model, default 16: its slots plus a short queue) is
+// not sent more; the shim answers 503 with Retry-After at once, so a flood is
+// turned away instead of queuing for minutes and timing out (RPG, 2026-12-07:
+// 4,344 questions sent at once held both 970s in timeouts for three hours).
 //
 // stdlib only -> a single static binary. Env:
 //
@@ -33,6 +40,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,6 +56,8 @@ import (
 
 const httpTimeout = 120 * time.Second // a cold model load plus a long state
 
+const defaultMaxInFlight = 16 // per upstream: llama-server's 4 slots plus a short queue
+
 type modelCfg struct {
 	Upstream string `json:"upstream"` // llama-server base URL, e.g. http://127.0.0.1:8080
 	// Upstreams lists several llama-servers serving the same model (one per GPU);
@@ -56,6 +66,9 @@ type modelCfg struct {
 	// Kind is "decision" (default: chat completions -> /v1/systemone) or
 	// "embeddings" (/v1/embeddings passed through to a llama-server --embedding).
 	Kind string `json:"kind"`
+	// MaxInFlight caps the requests one upstream holds (running plus queued in
+	// llama-server); past it the shim answers 503. 0 means defaultMaxInFlight.
+	MaxInFlight int64 `json:"max_in_flight"`
 
 	pool []*upstream
 }
@@ -86,6 +99,40 @@ func (m modelCfg) pick() (u *upstream, done func()) {
 	}
 	u.inFlight.Add(1)
 	return u, func() { u.inFlight.Add(-1) }
+}
+
+// errBusy is returned when every upstream of a model is at max_in_flight.
+var errBusy = fmt.Errorf("all upstreams are at max_in_flight; retry shortly")
+
+// admit picks an upstream as pick does, but refuses (errBusy) when even the least
+// busy one already holds max_in_flight requests.
+func (m modelCfg) admit() (*upstream, func(), error) {
+	limit := m.MaxInFlight
+	if limit <= 0 {
+		limit = defaultMaxInFlight
+	}
+	u, done := m.pick()
+	if u.inFlight.Load() > limit {
+		done()
+		return nil, nil, errBusy
+	}
+	return u, done, nil
+}
+
+// post sends body to an upstream path, cancelled when ctx (the caller's request) ends.
+func post(ctx context.Context, url string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return client.Do(req)
+}
+
+// writeBusy answers 503 with Retry-After for a model at capacity.
+func writeBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeErr(w, http.StatusServiceUnavailable, errBusy.Error())
 }
 
 type config struct {
@@ -159,11 +206,14 @@ func truncate(s string, n int) string {
 }
 
 // systemone posts a decision request to the model's llama-server.
-func systemone(name string, m modelCfg, body map[string]any) (json.RawMessage, int, error) {
+func systemone(ctx context.Context, name string, m modelCfg, body map[string]any) (json.RawMessage, int, error) {
 	b, _ := json.Marshal(body)
-	u, done := m.pick()
+	u, done, err := m.admit()
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, err
+	}
 	defer done()
-	resp, err := client.Post(u.url+"/v1/systemone", "application/json", bytes.NewReader(b))
+	resp, err := post(ctx, u.url+"/v1/systemone", b)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -295,8 +345,14 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	answer, status, err := systemone(req.Model, m, body)
-	if err != nil {
+	answer, status, err := systemone(r.Context(), req.Model, m, body)
+	switch {
+	case err == errBusy:
+		writeBusy(w)
+		return
+	case err != nil && r.Context().Err() != nil:
+		return // the caller hung up; nobody to answer
+	case err != nil:
 		log.Printf("decision failed (%s): %v", req.Model, err)
 		writeErr(w, status, err.Error())
 		return
@@ -344,8 +400,14 @@ func handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("decision model %q not found; see GET /v1/models", name))
 		return
 	}
-	answer, status, err := systemone(name, m, body)
-	if err != nil {
+	answer, status, err := systemone(r.Context(), name, m, body)
+	switch {
+	case err == errBusy:
+		writeBusy(w)
+		return
+	case err != nil && r.Context().Err() != nil:
+		return
+	case err != nil:
 		writeErr(w, status, err.Error())
 		return
 	}
@@ -368,9 +430,13 @@ func handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := json.Marshal(body)
-	u, done := m.pick()
+	u, done, err := m.admit()
+	if err != nil {
+		writeBusy(w)
+		return
+	}
 	defer done()
-	resp, err := client.Post(u.url+"/v1/embeddings", "application/json", bytes.NewReader(b))
+	resp, err := post(r.Context(), u.url+"/v1/embeddings", b)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
