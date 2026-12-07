@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -45,6 +46,8 @@ func TestAdmitDefaultLimit(t *testing.T) {
 func TestCallerHangUpCancelsUpstream(t *testing.T) {
 	cancelled := make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Go's server watches for a hang-up only once the body is read, as a real upstream does.
+		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():
 			close(cancelled)
