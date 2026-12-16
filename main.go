@@ -21,7 +21,9 @@
 // Each entry in models.json is one OpenAI "model" bound to one or more
 // llama-servers serving that same model ("upstream", or "upstreams" for several,
 // e.g. one per GPU). Each request goes to the upstream with the fewest requests in
-// flight, ties broken at random. A model of kind "embeddings" is a
+// flight, ties broken at random; with "prefer_first_below": N the first upstream
+// takes every request while it holds fewer than N, and only the overflow is
+// spread. A model of kind "embeddings" is a
 // llama-server --embedding behind POST /v1/embeddings, passed through as is, so a
 // GPU tier's embedder rides the same bifrost provider. Config is read at startup.
 //
@@ -69,6 +71,13 @@ type modelCfg struct {
 	// MaxInFlight caps the requests one upstream holds (running plus queued in
 	// llama-server); past it the shim answers 503. 0 means defaultMaxInFlight.
 	MaxInFlight int64 `json:"max_in_flight"`
+	// PreferFirstBelow makes the first upstream the preferred one: it takes every
+	// request while it holds fewer than this many, and only the overflow is spread
+	// by fewest in flight. For a pool where one card is far faster than the rest
+	// (operator, 2026-12-16: "3090 first, 970s overflow"; the 3090 answers a d1
+	// question in ~0.12 s, a GTX 970 in 1.35-2.2 s). 0 (default) spreads every
+	// request by fewest in flight.
+	PreferFirstBelow int64 `json:"prefer_first_below"`
 
 	pool []*upstream
 }
@@ -83,6 +92,20 @@ type upstream struct {
 // always taking the first sent it 61% of a two-GPU pool's calls under RPG's
 // run98 (2026-12-04), saturating its slots while the other GPU had room.
 func (m modelCfg) pick() (u *upstream, done func()) {
+	if m.PreferFirstBelow > 0 {
+		first := m.pool[0]
+		// Claim a place on the preferred upstream atomically, so a burst can't
+		// all read "free" at once and pile onto it.
+		for {
+			n := first.inFlight.Load()
+			if n >= m.PreferFirstBelow {
+				break
+			}
+			if first.inFlight.CompareAndSwap(n, n+1) {
+				return first, func() { first.inFlight.Add(-1) }
+			}
+		}
+	}
 	var best int64
 	tied := 0
 	for i, c := range m.pool {

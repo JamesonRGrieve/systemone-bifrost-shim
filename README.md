@@ -61,6 +61,12 @@ To spread one model over several llama-servers (one per GPU, say), list them in 
 }
 ```
 
+When one server is much faster than the rest, list it first and set `prefer_first_below`: the first upstream takes every request while it holds fewer than that many, and only the overflow is spread by fewest in flight. With a 3090 at about 0.12 s per d1 question beside GTX 970s at 1.35–2.2 s, `"prefer_first_below": 2` keeps the 970s for bursts only.
+
+```json
+{"models": {"d1-2b": {"upstreams": ["http://198.51.100.7:80", "http://127.0.0.1:8080", "http://127.0.0.1:8082"], "prefer_first_below": 2}}}
+```
+
 ### Overload and hang-ups
 
 Each upstream holds at most `max_in_flight` requests (per model; default 16, about four slots plus a short queue). When every upstream of a model is full, the shim answers `503` with `Retry-After: 1` at once rather than queueing. Callers should cap their own concurrency below the pool's slot count and back off on 503.
