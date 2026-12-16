@@ -61,11 +61,19 @@ To spread one model over several llama-servers (one per GPU, say), list them in 
 }
 ```
 
-When one server is much faster than the rest, list it first and set `prefer_first_below`: the first upstream takes every request while it holds fewer than that many, and only the overflow is spread by fewest in flight. With a 3090 at about 0.12 s per d1 question beside GTX 970s at 1.35–2.2 s, `"prefer_first_below": 2` keeps the 970s for bursts only.
+### Tiers: fastest cards first
+
+When the servers differ in speed, group them into `tiers`, fastest first, instead of `upstreams`. Tiers fill top down: a request goes to the least busy server of the first tier that has one holding fewer than its `fill_below`, so a slower tier sees only what the faster ones can't take. A tier without `fill_below` takes everything that reaches it. When every tier is at its `fill_below`, the request goes to the least busy server in the whole pool.
 
 ```json
-{"models": {"d1-2b": {"upstreams": ["http://198.51.100.7:80", "http://127.0.0.1:8080", "http://127.0.0.1:8082"], "prefer_first_below": 2}}}
+{"models": {"d1-2b": {"tiers": [
+  {"upstreams": ["http://198.51.100.7:80"], "fill_below": 4},
+  {"upstreams": ["http://10.0.0.21:80", "http://10.0.0.22:80"], "fill_below": 4},
+  {"upstreams": ["http://127.0.0.1:8080", "http://127.0.0.1:8082"]}
+]}}}
 ```
+
+`prefer_first_below: N` with `upstreams` is the two-tier shorthand: the first upstream alone, filled below N, over the rest.
 
 ### Overload and hang-ups
 

@@ -21,9 +21,10 @@
 // Each entry in models.json is one OpenAI "model" bound to one or more
 // llama-servers serving that same model ("upstream", or "upstreams" for several,
 // e.g. one per GPU). Each request goes to the upstream with the fewest requests in
-// flight, ties broken at random; with "prefer_first_below": N the first upstream
-// takes every request while it holds fewer than N, and only the overflow is
-// spread. A model of kind "embeddings" is a
+// flight, ties broken at random. "tiers" orders upstreams fastest first and fills
+// them top down: a tier takes requests while one of its upstreams holds fewer than
+// its fill_below, and only the overflow reaches the tier under it
+// ("prefer_first_below": N is the two-tier shorthand). A model of kind "embeddings" is a
 // llama-server --embedding behind POST /v1/embeddings, passed through as is, so a
 // GPU tier's embedder rides the same bifrost provider. Config is read at startup.
 //
@@ -71,15 +72,32 @@ type modelCfg struct {
 	// MaxInFlight caps the requests one upstream holds (running plus queued in
 	// llama-server); past it the shim answers 503. 0 means defaultMaxInFlight.
 	MaxInFlight int64 `json:"max_in_flight"`
-	// PreferFirstBelow makes the first upstream the preferred one: it takes every
-	// request while it holds fewer than this many, and only the overflow is spread
-	// by fewest in flight. For a pool where one card is far faster than the rest
-	// (operator, 2026-12-16: "3090 first, 970s overflow"; the 3090 answers a d1
-	// question in ~0.12 s, a GTX 970 in 1.35-2.2 s). 0 (default) spreads every
-	// request by fewest in flight.
+	// PreferFirstBelow is the two-tier shorthand: the first upstream is a tier of
+	// its own filled below this many, the rest the tier under it. 0 (default)
+	// spreads every request by fewest in flight. Ignored when Tiers is set.
 	PreferFirstBelow int64 `json:"prefer_first_below"`
+	// Tiers groups upstreams fastest first and fills them top down (operator,
+	// 2026-12-16: "a full tier system in the shim that fills top down"): a request
+	// goes to the least busy upstream of the first tier with one holding fewer than
+	// its fill_below; a tier with no fill_below takes everything that reaches it.
+	// When every tier is at its fill_below, the request is spread over the whole
+	// pool by fewest in flight. Use instead of upstream/upstreams.
+	Tiers []tierCfg `json:"tiers"`
 
-	pool []*upstream
+	pool  []*upstream
+	tiers []tier
+}
+
+type tierCfg struct {
+	Upstreams []string `json:"upstreams"`
+	// FillBelow: this tier takes a request while one of its upstreams holds fewer
+	// than this many. 0 means no limit: the tier takes every request reaching it.
+	FillBelow int64 `json:"fill_below"`
+}
+
+type tier struct {
+	members   []*upstream
+	fillBelow int64
 }
 
 type upstream struct {
@@ -87,28 +105,27 @@ type upstream struct {
 	inFlight atomic.Int64
 }
 
-// pick returns the upstream with the fewest requests in flight, already counted;
-// the caller must call done. A tie goes to one of the tied upstreams at random:
-// always taking the first sent it 61% of a two-GPU pool's calls under RPG's
-// run98 (2026-12-04), saturating its slots while the other GPU had room.
-func (m modelCfg) pick() (u *upstream, done func()) {
-	if m.PreferFirstBelow > 0 {
-		first := m.pool[0]
-		// Claim a place on the preferred upstream atomically, so a burst can't
-		// all read "free" at once and pile onto it.
-		for {
-			n := first.inFlight.Load()
-			if n >= m.PreferFirstBelow {
-				break
-			}
-			if first.inFlight.CompareAndSwap(n, n+1) {
-				return first, func() { first.inFlight.Add(-1) }
-			}
-		}
+// tierList returns the model's tiers: Tiers as loaded, else the two-tier
+// PreferFirstBelow shorthand, else the whole pool as one tier.
+func (m modelCfg) tierList() []tier {
+	if len(m.tiers) > 0 {
+		return m.tiers
 	}
+	if m.PreferFirstBelow > 0 && len(m.pool) > 1 {
+		return []tier{{members: m.pool[:1], fillBelow: m.PreferFirstBelow}, {members: m.pool[1:]}}
+	}
+	return []tier{{members: m.pool}}
+}
+
+// least returns the upstream in us with the fewest requests in flight. A tie goes
+// to one of the tied upstreams at random: always taking the first sent it 61% of a
+// two-GPU pool's calls under RPG's run98 (2026-12-04), saturating its slots while
+// the other GPU had room.
+func least(us []*upstream) *upstream {
+	var u *upstream
 	var best int64
 	tied := 0
-	for i, c := range m.pool {
+	for i, c := range us {
 		n := c.inFlight.Load()
 		switch {
 		case i == 0 || n < best:
@@ -120,6 +137,55 @@ func (m modelCfg) pick() (u *upstream, done func()) {
 			}
 		}
 	}
+	return u
+}
+
+// claimBelow takes a place on the least busy upstream in us holding fewer than
+// limit, atomically, so a burst can't all read "free" at once and pile onto one.
+// It returns nil when every upstream in us is at the limit.
+func claimBelow(us []*upstream, limit int64) *upstream {
+	for {
+		var u *upstream
+		var best int64
+		tied := 0
+		for _, c := range us {
+			n := c.inFlight.Load()
+			if n >= limit {
+				continue
+			}
+			switch {
+			case u == nil || n < best:
+				u, best, tied = c, n, 1
+			case n == best:
+				tied++
+				if rand.IntN(tied) == 0 {
+					u = c
+				}
+			}
+		}
+		if u == nil {
+			return nil
+		}
+		if u.inFlight.CompareAndSwap(best, best+1) {
+			return u
+		}
+	}
+}
+
+// pick returns an upstream with a place already counted; the caller must call
+// done. Tiers fill top down (see Tiers); within a tier the least busy goes first.
+func (m modelCfg) pick() (u *upstream, done func()) {
+	for _, t := range m.tierList() {
+		if t.fillBelow <= 0 {
+			u = least(t.members)
+			u.inFlight.Add(1)
+			return u, func() { u.inFlight.Add(-1) }
+		}
+		if u = claimBelow(t.members, t.fillBelow); u != nil {
+			return u, func() { u.inFlight.Add(-1) }
+		}
+	}
+	u = least(m.pool)
 	u.inFlight.Add(1)
 	return u, func() { u.inFlight.Add(-1) }
 }
@@ -188,16 +254,34 @@ func loadConfig() error {
 		return fmt.Errorf("%s defines no models", cfgPath)
 	}
 	for name, m := range cfg.Models {
-		urls := m.Upstreams
-		if m.Upstream != "" {
-			urls = append([]string{m.Upstream}, urls...)
-		}
-		if len(urls) == 0 {
-			return fmt.Errorf("model %q has no upstream", name)
-		}
-		m.pool = nil
-		for _, u := range urls {
-			m.pool = append(m.pool, &upstream{url: strings.TrimRight(u, "/")})
+		m.pool, m.tiers = nil, nil
+		if len(m.Tiers) > 0 {
+			if m.Upstream != "" || len(m.Upstreams) > 0 {
+				return fmt.Errorf("model %q: set tiers or upstream(s), not both", name)
+			}
+			for i, tc := range m.Tiers {
+				if len(tc.Upstreams) == 0 {
+					return fmt.Errorf("model %q: tier %d has no upstreams", name, i)
+				}
+				t := tier{fillBelow: tc.FillBelow}
+				for _, u := range tc.Upstreams {
+					up := &upstream{url: strings.TrimRight(u, "/")}
+					t.members = append(t.members, up)
+					m.pool = append(m.pool, up)
+				}
+				m.tiers = append(m.tiers, t)
+			}
+		} else {
+			urls := m.Upstreams
+			if m.Upstream != "" {
+				urls = append([]string{m.Upstream}, urls...)
+			}
+			if len(urls) == 0 {
+				return fmt.Errorf("model %q has no upstream", name)
+			}
+			for _, u := range urls {
+				m.pool = append(m.pool, &upstream{url: strings.TrimRight(u, "/")})
+			}
 		}
 		if m.Kind == "" {
 			m.Kind = "decision"
